@@ -1,0 +1,17 @@
+
+openai
+python-dotenv
+requests
+beautifulsoup4
+pandas
+streamlit
+fastapi
+uvicorn[standard]
+pydantic
+sqlalchemy
+psycopg[binary]
+alembic
+slowapi
+PyJWT
+pwdlib[argon2]
+email-validator
