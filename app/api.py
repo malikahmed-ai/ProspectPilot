@@ -8,6 +8,8 @@ from fastapi import (
     Request,
     status,
 )
+from contextlib import asynccontextmanager
+from app.database.init_db import initialize_database
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl, Field, EmailStr
 from sqlalchemy.orm import Session
@@ -33,7 +35,6 @@ from app.services.security import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
 )
 
-
 # =========================================================
 # LOGGING
 # =========================================================
@@ -45,15 +46,23 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-
 # =========================================================
 # APPLICATION
 # =========================================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Initializing ProspectPilot database...")
+    initialize_database()
+    logger.info("Database initialization completed.")
+    yield
+    logger.info("ProspectPilot API shutting down.")
 
 app = FastAPI(
     title="ProspectPilot API",
     description="AI-powered business research and sales prospecting API",
     version="2.1.0",
+    lifespan=lifespan,
 )
 
 limiter = Limiter(key_func=get_remote_address)
@@ -63,7 +72,6 @@ app.add_exception_handler(
     RateLimitExceeded,
     _rate_limit_exceeded_handler,
 )
-
 
 # =========================================================
 # CORS
@@ -96,7 +104,6 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
 )
 
-
 # =========================================================
 # REQUEST SCHEMAS
 # =========================================================
@@ -105,17 +112,14 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=12, max_length=128)
 
-
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
-
 
 class BusinessRequest(BaseModel):
     business_name: str = Field(min_length=2, max_length=150)
     website: HttpUrl
     description: str = Field(min_length=5, max_length=2000)
-
 
 # =========================================================
 # RESPONSE HELPERS
@@ -139,13 +143,11 @@ def serialize_report(report):
         ),
     }
 
-
 def serialize_user(user: User):
     return {
         "id": user.id,
         "email": user.email,
     }
-
 
 # =========================================================
 # ROOT
@@ -159,7 +161,6 @@ def home():
         "version": "2.1.0",
     }
 
-
 # =========================================================
 # HEALTH
 # =========================================================
@@ -171,7 +172,6 @@ def health_check():
         "status": "healthy",
         "service": "ProspectPilot API",
     }
-
 
 # =========================================================
 # REGISTER
@@ -229,7 +229,6 @@ def register(
         "user": serialize_user(user),
     }
 
-
 # =========================================================
 # LOGIN
 # =========================================================
@@ -266,7 +265,6 @@ def login(
         "user": serialize_user(user),
     }
 
-
 # =========================================================
 # CURRENT USER
 # =========================================================
@@ -279,7 +277,6 @@ def current_user(
         "success": True,
         "user": serialize_user(user),
     }
-
 
 # =========================================================
 # BUSINESS ANALYSIS
@@ -358,7 +355,6 @@ def analyze(
             detail="Business research failed. Please try again.",
         )
 
-
 # =========================================================
 # GET USER REPORTS
 # =========================================================
@@ -396,7 +392,6 @@ def list_reports(
             detail="Could not retrieve saved reports.",
         )
 
-
 # =========================================================
 # GET ONE USER REPORT
 # =========================================================
@@ -425,7 +420,6 @@ def retrieve_report(
         "success": True,
         "report": serialize_report(report),
     }
-
 
 # =========================================================
 # DELETE ONE USER REPORT
