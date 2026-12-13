@@ -1,19 +1,44 @@
+from app.tools import website_crawler
 
-from app.tools.website_crawler import research_multiple_pages
 
-results = research_multiple_pages(
-    "https://example.com"
-)
+def test_crawler_discovers_internal_pages_without_second_fetch(monkeypatch):
+    calls = []
+    homepage = {
+        "success": True,
+        "url": "https://example.test/",
+        "title": "Example",
+        "headings": [],
+        "page_text": "Home",
+        "links": [
+            "https://example.test/about",
+            "https://example.test/services",
+            "https://outside.test/about",
+            "http://example.test/contact",
+        ],
+    }
 
-print("\nMULTI-PAGE RESEARCH\n")
+    def fake_research(url):
+        calls.append(url)
+        if url == "https://example.test/":
+            return homepage
+        return {
+            "success": True,
+            "url": url,
+            "title": "Internal",
+            "headings": [],
+            "page_text": "Page",
+            "links": [],
+        }
 
-print("Pages discovered:", len(results))
+    monkeypatch.setattr(website_crawler, "research_website", fake_research)
+    monkeypatch.setattr(website_crawler, "is_safe_url", lambda url: True)
 
-for page in results:
+    results = website_crawler.research_multiple_pages("https://example.test/")
 
-    print("\n--------------------")
-
-    print("URL:", page["url"])
-    print("Title:", page["title"])
-    print("Headings:", page["headings"])
-    print("Text:", page["page_text"][:500])
+    assert len(results) == 3
+    assert calls == [
+        "https://example.test/",
+        "https://example.test/about",
+        "https://example.test/services",
+    ]
+    assert all("outside.test" not in item["url"] for item in results)

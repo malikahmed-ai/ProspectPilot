@@ -177,3 +177,40 @@ def test_duplicate_email_is_rejected(client):
         },
     )
     assert response.status_code == 409
+
+
+def test_analyze_rejects_user_without_credits(
+    client,
+    db_session,
+):
+    from app.database.models import User
+    from app.services.security import (
+        hash_password,
+        create_access_token,
+    )
+
+    user = User(
+        email="zero-credits@example.com",
+        password_hash=hash_password("TestPassword123!"),
+    )
+
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+
+    token = create_access_token(user.id)
+
+    response = client.post(
+        "/analyze",
+        headers={
+            "Authorization": f"Bearer {token}",
+        },
+        json={
+            "business_name": "Test Business",
+            "website": "https://example.com",
+            "description": "A test business website.",
+        },
+    )
+
+    assert response.status_code == 402
+    assert "credits" in response.json()["detail"].lower()

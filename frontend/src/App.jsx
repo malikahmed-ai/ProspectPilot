@@ -1,14 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+﻿import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
-  ArrowDownRight,
   ArrowUpRight,
   Bell,
   BriefcaseBusiness,
   CheckCircle2,
   ChevronDown,
   CircleHelp,
-  Clock3,
   FileText,
   Filter,
   Globe,
@@ -22,13 +20,11 @@ import {
   Target,
   Users,
   X,
-  Zap,
   ExternalLink,
   AlertCircle,
   Copy,
   RefreshCw,
   Eye,
-  ChartNoAxesCombined,
   LogOut,
   Trash2,
 } from "lucide-react";
@@ -924,7 +920,7 @@ function ResearchBusiness({
                     {finding.evidence_quote && (
                       <div className="evidence-box">
                         <span>WEBSITE EVIDENCE</span>
-                        <p>“{finding.evidence_quote}”</p>
+                        <p>â€œ{finding.evidence_quote}â€</p>
                       </div>
                     )}
 
@@ -932,7 +928,7 @@ function ResearchBusiness({
                       <a
                         href={finding.source_url}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="source-link"
                       >
                         View source page <ExternalLink size={14} />
@@ -1035,7 +1031,7 @@ function LeadsPage({ history }) {
                       <a
                         href={item.website}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="table-link"
                       >
                         {item.website}
@@ -1082,7 +1078,7 @@ function ReportsPage({ history, onDeleteReport, deletingReportId }) {
     try {
       await navigator.clipboard.writeText(outreach.draft);
       alert("Outreach draft copied successfully.");
-    } catch (error) {
+    } catch {
       console.error("Failed to copy outreach draft:", error);
       alert("Could not copy the outreach draft.");
     }
@@ -1141,7 +1137,7 @@ function ReportsPage({ history, onDeleteReport, deletingReportId }) {
                 <div className="report-row-info">
                   <strong>{item.businessName}</strong>
                   <span>
-                    {item.website} · {item.date}
+                    {item.website} Â· {item.date}
                   </span>
                 </div>
 
@@ -1205,7 +1201,7 @@ function ReportsPage({ history, onDeleteReport, deletingReportId }) {
                 onClick={() => {
                   try {
                     exportResearchReport(selectedReport);
-                  } catch (error) {
+                  } catch {
                     alert(error.message);
                   }
                 }}
@@ -1324,7 +1320,7 @@ function ReportsPage({ history, onDeleteReport, deletingReportId }) {
                     {finding.evidence_quote && (
                       <div className="evidence-box">
                         <span>WEBSITE EVIDENCE</span>
-                        <p>“{finding.evidence_quote}”</p>
+                        <p>â€œ{finding.evidence_quote}â€</p>
                       </div>
                     )}
 
@@ -1332,7 +1328,7 @@ function ReportsPage({ history, onDeleteReport, deletingReportId }) {
                       <a
                         href={finding.source_url}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="source-link"
                       >
                         View source page
@@ -1530,7 +1526,7 @@ function App() {
         if (cancelled) return;
 
         setUser(result.user || result);
-      } catch (error) {
+      } catch {
         if (!cancelled) {
           sessionStorage.removeItem("prospectpilot_token");
           setToken(null);
@@ -1598,7 +1594,7 @@ function App() {
         });
 
         setHistory(formattedReports);
-      } catch (error) {
+      } catch {
         if (!cancelled) {
           console.error("History loading failed:", error);
           setHistoryError(error.message);
@@ -1629,7 +1625,7 @@ function App() {
       setHistory((previous) =>
         previous.filter((item) => item.id !== reportId)
       );
-    } catch (error) {
+    } catch {
       console.error("Report deletion failed:", error);
       alert(error.message || "Could not delete this report.");
     } finally {
@@ -1766,7 +1762,7 @@ function App() {
           </div>
 
           <span>
-            AI-assisted research · Human-reviewed decisions
+            AI-assisted research Â· Human-reviewed decisions
           </span>
         </footer>
       </main>

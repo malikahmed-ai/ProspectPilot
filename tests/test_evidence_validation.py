@@ -1,52 +1,61 @@
-
 import json
 
-from app.services.llm import validate_evidence_with_ai
+from app.services import evidence_extractor
 
 
-
-finding = {
-    "opportunity": "The website explicitly states that booking is currently unavailable.",
-    "finding_type": "opportunity",
-    "status": "supported",
-    "evidence_quote": "Booking is currently unavailable.",
-    "source_url": "https://example.com"
-}
-
-
-website_pages = [
-    {
-        "url": "https://example.com",
-        "title": "Example Business",
-        "page_text": (
-            "Welcome to our business. "
-            "Booking is currently unavailable."
-        )
-    }
-]
-
-
-response = validate_evidence_with_ai(
-    finding=finding,
-    website_pages=website_pages
-)
-
-print("\n========== VALIDATION RESULT ==========")
-
-try:
-    result = json.loads(response)
-
-    print(json.dumps(result, indent=4))
-
-    assert isinstance(result.get("supported"), bool)
-    assert result.get("confidence") in (
-        "high", "medium", "low"
+def test_evidence_requires_exact_quote_and_source_match(monkeypatch):
+    monkeypatch.setattr(
+        evidence_extractor,
+        "validate_evidence_with_ai",
+        lambda **kwargs: json.dumps({
+            "supported": True,
+            "reason": "The claim is directly supported.",
+            "confidence": "high",
+        }),
     )
 
-    print("\nVALIDATOR RESPONSE FORMAT PASSED")
+    finding = {
+        "opportunity": "Booking is unavailable",
+        "finding_type": "opportunity",
+        "status": "supported",
+        "priority": "medium",
+        "evidence_quote": "Booking is currently unavailable.",
+        "source_url": "https://example.test/booking",
+    }
+    pages = [{
+        "url": "https://example.test/booking",
+        "page_text": "Booking is currently unavailable.",
+        "title": "Booking",
+    }]
 
-except (json.JSONDecodeError, AssertionError) as error:
-    print("VALIDATION TEST FAILED:", error)
-    print("Raw response:", response)
+    result = evidence_extractor.verify_evidence(finding, pages)
+    assert result["verified"] is True
+    assert result["status"] == "supported"
 
-print("=======================================")
+
+def test_evidence_with_wrong_quote_is_not_verified(monkeypatch):
+    def should_not_call_ai(**kwargs):
+        raise AssertionError("AI validator should not run for missing exact quote")
+
+    monkeypatch.setattr(
+        evidence_extractor,
+        "validate_evidence_with_ai",
+        should_not_call_ai,
+    )
+
+    finding = {
+        "opportunity": "Invented claim",
+        "finding_type": "opportunity",
+        "status": "supported",
+        "priority": "high",
+        "evidence_quote": "This quote is not on the page.",
+        "source_url": "https://example.test/",
+    }
+    pages = [{
+        "url": "https://example.test/",
+        "page_text": "Only verified content is shown here.",
+    }]
+
+    result = evidence_extractor.verify_evidence(finding, pages)
+    assert result["verified"] is False
+    assert result["status"] == "insufficient_evidence"

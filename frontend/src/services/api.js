@@ -1,7 +1,17 @@
 
+const configuredApiUrl = import.meta.env.VITE_API_URL?.trim();
+
+if (import.meta.env.PROD && !configuredApiUrl) {
+  throw new Error("VITE_API_URL must be configured for production builds.");
+}
+
 const API_URL = (
-  import.meta.env.VITE_API_URL || "http://127.0.0.1:8000"
+  configuredApiUrl || "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
+
+if (import.meta.env.PROD && !API_URL.startsWith("https://")) {
+  throw new Error("Production API URL must use HTTPS.");
+}
 
 async function handleResponse(response) {
   const data = await response.json().catch(() => ({}));

@@ -1,5 +1,6 @@
 import logging
 import os
+import json
 
 from fastapi import (
     FastAPI,
@@ -9,17 +10,18 @@ from fastapi import (
     status,
 )
 from contextlib import asynccontextmanager
-from app.database.init_db import initialize_database
+from uuid import uuid4
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from sqlalchemy import text
 from pydantic import BaseModel, HttpUrl, Field, EmailStr
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
 from app.agent import analyze_business
-from app.database.connection import get_db
+from app.database.connection import get_db, engine
 from app.database.models import User
 from app.database.repository import (
     save_report,
@@ -33,6 +35,13 @@ from app.services.security import (
     create_access_token,
     get_current_user,
     ACCESS_TOKEN_EXPIRE_MINUTES,
+    DUMMY_PASSWORD_HASH,
+)
+from app.routes.billing import router as billing_router
+from app.services.rate_limit import limiter
+from app.services.credits import (
+    consume_credits,
+    add_credits,
 )
 
 # =========================================================
@@ -52,20 +61,65 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Initializing ProspectPilot database...")
-    initialize_database()
-    logger.info("Database initialization completed.")
+    logger.info("ProspectPilot API starting...")
     yield
     logger.info("ProspectPilot API shutting down.")
+
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+IS_PRODUCTION = APP_ENV == "production"
+
+raw_cors_origins = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173",
+)
+cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in raw_cors_origins.split(",")
+    if origin.strip()
+]
+
+raw_allowed_hosts = os.getenv(
+    "ALLOWED_HOSTS",
+    "localhost,127.0.0.1,testserver",
+)
+allowed_hosts = [
+    host.strip().lower()
+    for host in raw_allowed_hosts.split(",")
+    if host.strip()
+]
+
+rate_limit_storage_uri = os.getenv(
+    "RATE_LIMIT_STORAGE_URI",
+    "memory://",
+).strip()
+
+if IS_PRODUCTION:
+    if not cors_origins or "*" in cors_origins:
+        raise RuntimeError("Production CORS_ORIGINS must contain explicit origins.")
+    if any(not origin.startswith("https://") for origin in cors_origins):
+        raise RuntimeError("Production CORS origins must use HTTPS.")
+    if (
+        not allowed_hosts
+        or "*" in allowed_hosts
+        or set(allowed_hosts).issubset({"localhost", "127.0.0.1", "testserver"})
+    ):
+        raise RuntimeError("Production ALLOWED_HOSTS must contain the real API hostname.")
+    if rate_limit_storage_uri.startswith("memory://"):
+        raise RuntimeError(
+            "Production requires shared RATE_LIMIT_STORAGE_URI (Redis recommended)."
+        )
 
 app = FastAPI(
     title="ProspectPilot API",
     description="AI-powered business research and sales prospecting API",
     version="2.1.0",
     lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
-limiter = Limiter(key_func=get_remote_address)
+app.include_router(billing_router)
 
 app.state.limiter = limiter
 app.add_exception_handler(
@@ -73,36 +127,99 @@ app.add_exception_handler(
     _rate_limit_exceeded_handler,
 )
 
-# =========================================================
-# CORS
-# =========================================================
-# Development default:
-#   http://localhost:5173,http://127.0.0.1:5173
-#
-# Production .env example:
-#   CORS_ORIGINS=https://your-real-frontend-domain.com
-#
-# Bearer-token authentication is used, not cookies, so
-# allow_credentials remains False.
-
-raw_cors_origins = os.getenv(
-    "CORS_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173",
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=allowed_hosts,
 )
-
-cors_origins = [
-    origin.strip().rstrip("/")
-    for origin in raw_cors_origins.split(",")
-    if origin.strip()
-]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
+    max_age=600,
 )
+
+
+class RequestBodyLimitMiddleware:
+    """Bound request bodies before FastAPI/Pydantic reads them."""
+
+    def __init__(self, app, max_bytes: int = 1_048_576):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+
+        content_length = None
+        for key, value in scope.get("headers", []):
+            if key.lower() == b"content-length":
+                try:
+                    content_length = int(value.decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    content_length = self.max_bytes + 1
+                break
+
+        if content_length is not None and content_length > self.max_bytes:
+            await self._reject(send)
+            return
+
+        body = bytearray()
+        more_body = True
+        while more_body:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > self.max_bytes:
+                await self._reject(send)
+                return
+            more_body = message.get("more_body", False)
+
+        delivered = False
+
+        async def replay_receive():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay_receive, send)
+
+    @staticmethod
+    async def _reject(send):
+        payload = json.dumps({"detail": "Request body too large."}).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": payload})
+
+
+app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1_048_576)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    request_id = uuid4().hex
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Cache-Control"] = "no-store"
+    if IS_PRODUCTION:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 # =========================================================
 # REQUEST SCHEMAS
@@ -167,6 +284,16 @@ def home():
 
 @app.get("/health")
 def health_check():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("Health check database probe failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service temporarily unavailable.",
+        )
+
     return {
         "success": True,
         "status": "healthy",
@@ -246,10 +373,17 @@ def login(
         User.email == email
     ).first()
 
-    if user is None or not verify_password(
-        auth_data.password,
-        user.password_hash,
-    ):
+    if user is None:
+        # Perform a real hash verification for unknown accounts too.
+        verify_password(auth_data.password, DUMMY_PASSWORD_HASH)
+        valid_password = False
+    else:
+        valid_password = verify_password(
+            auth_data.password,
+            user.password_hash,
+        )
+
+    if not valid_password:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password.",
@@ -300,8 +434,36 @@ def analyze(
             detail="Business name and description are required.",
         )
 
+    research_reference = f"research-{uuid4().hex}"
+
+    try:
+        consume_credits(
+            db=db,
+            user_id=user.id,
+            amount=1,
+            description=f"Research for {business_name}",
+            reference_key=research_reference,
+        )
+    except ValueError as exc:
+        if "Insufficient credits" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail="Not enough credits. Please top up your credits.",
+            )
+        logger.warning("Credit transaction rejected for user %s", user.id)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not process the credit transaction.",
+        )
+    except Exception:
+        logger.exception("Credit deduction failed for user %s", user.id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not deduct credits. Please try again.",
+        )
+
     logger.info(
-        "User %s started research for %s",
+        "User %s started research for %s (1 credit consumed)",
         user.id,
         business_name,
     )
@@ -319,10 +481,7 @@ def analyze(
         if result.get("success") is False:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=result.get(
-                    "error",
-                    "Business analysis could not be completed.",
-                ),
+                detail="Business analysis could not be completed.",
             )
 
         saved_report = save_report(
@@ -341,19 +500,61 @@ def analyze(
 
         return result
 
-    except HTTPException:
-        raise
-
-    except Exception:
-        logger.exception(
-            "Analysis failed for user %s",
-            user.id,
-        )
+    except HTTPException as exc:
+        # The only expected HTTPException inside this block is a failed
+        # business analysis. Refund is tied to the exact usage ledger entry.
+        try:
+            add_credits(
+                db=db,
+                user_id=user.id,
+                amount=1,
+                transaction_type="refund",
+                description=f"Refund for failed research: {business_name}",
+                reference_key=f"{research_reference}-refund",
+                related_reference_key=research_reference,
+            )
+        except Exception:
+            logger.exception("Credit refund failed for user %s", user.id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Business research failed and the credit refund could not be confirmed. "
+                    "Please contact support before retrying."
+                ),
+            ) from exc
 
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Business research failed. Please try again.",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Business analysis could not be completed.",
+        ) from exc
+
+    except Exception as exc:
+        refund_succeeded = False
+        try:
+            add_credits(
+                db=db,
+                user_id=user.id,
+                amount=1,
+                transaction_type="refund",
+                description=f"Refund for failed research: {business_name}",
+                reference_key=f"{research_reference}-refund",
+                related_reference_key=research_reference,
+            )
+            refund_succeeded = True
+        except Exception:
+            logger.exception("Credit refund failed for user %s", user.id)
+
+        logger.exception("Analysis failed for user %s", user.id)
+        public_message = (
+            "Business research failed. Your credit has been refunded. Please try again."
+            if refund_succeeded
+            else "Business research failed and the credit refund could not be confirmed. "
+                 "Please contact support before retrying."
         )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=public_message,
+        ) from exc
 
 # =========================================================
 # GET USER REPORTS

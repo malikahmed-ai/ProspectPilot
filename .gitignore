@@ -46,3 +46,12 @@ Thumbs.db
 # Node
 node_modules/
 frontend/dist/
+
+# Local audit archives
+*.zip
+
+# Local audit archives
+*.zip
+
+# Local audit archives
+*.zip
