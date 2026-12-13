@@ -1,8 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
 import jwt
-
-from app.database.models import User
+from app.database.models import User, CreditTransaction
+from sqlalchemy import func
 from app.database.repository import save_report
 from app.services.security import hash_password
 
@@ -214,3 +214,84 @@ def test_analyze_rejects_user_without_credits(
 
     assert response.status_code == 402
     assert "credits" in response.json()["detail"].lower()
+
+
+
+def test_new_user_receives_starter_credits(
+    client,
+    db_session,
+):
+    email = "starter-test@example.com"
+
+    response = client.post(
+        "/auth/register",
+        json={
+            "email": email,
+            "password": "StrongTestPassword123!",
+        },
+    )
+
+    assert response.status_code == 201
+
+    user_id = response.json()["user"]["id"]
+
+    balance = db_session.query(
+        func.coalesce(
+            func.sum(CreditTransaction.credit_delta),
+            0,
+        )
+    ).filter(
+        CreditTransaction.user_id == user_id
+    ).scalar()
+
+    assert balance == 20
+
+    transaction = db_session.query(
+        CreditTransaction
+    ).filter(
+        CreditTransaction.user_id == user_id
+    ).one()
+
+    assert transaction.transaction_type == "signup_bonus"
+    assert transaction.credit_delta == 20
+    assert transaction.balance_after == 20
+    assert transaction.reference_key.startswith("signup-")
+    assert len(transaction.reference_key) > len("signup-")
+
+
+def test_duplicate_registration_does_not_grant_extra_credits(
+    client,
+    db_session,
+):
+    email = "duplicate-starter@example.com"
+
+    first_response = client.post(
+        "/auth/register",
+        json={
+            "email": email,
+            "password": "StrongTestPassword123!",
+        },
+    )
+
+    assert first_response.status_code == 201
+
+    user_id = first_response.json()["user"]["id"]
+
+    second_response = client.post(
+        "/auth/register",
+        json={
+            "email": email,
+            "password": "AnotherStrongPassword123!",
+        },
+    )
+
+    assert second_response.status_code == 409
+
+    transactions = db_session.query(
+        CreditTransaction
+    ).filter(
+        CreditTransaction.user_id == user_id
+    ).all()
+
+    assert len(transactions) == 1
+    assert transactions[0].credit_delta == 20

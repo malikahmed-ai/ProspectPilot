@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from sqlalchemy import text
+from sqlalchemy import text, func
 from pydantic import BaseModel, HttpUrl, Field, EmailStr
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -22,7 +22,11 @@ from slowapi.errors import RateLimitExceeded
 
 from app.agent import analyze_business
 from app.database.connection import get_db, engine
-from app.database.models import User
+from app.database.models import (
+    User,
+    Plan,
+    CreditTransaction,
+)
 from app.database.repository import (
     save_report,
     get_all_reports,
@@ -141,7 +145,6 @@ app.add_middleware(
     max_age=600,
 )
 
-
 class RequestBodyLimitMiddleware:
     """Bound request bodies before FastAPI/Pydantic reads them."""
 
@@ -203,9 +206,7 @@ class RequestBodyLimitMiddleware:
         })
         await send({"type": "http.response.body", "body": payload})
 
-
 app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1_048_576)
-
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
@@ -323,6 +324,19 @@ def register(
             detail="An account with this email already exists.",
         )
 
+    # Find the active Starter plan.
+    starter_plan = db.query(Plan).filter(
+        Plan.slug == "starter",
+        Plan.is_active.is_(True),
+    ).first()
+
+    if not starter_plan or starter_plan.credits <= 0:
+        logger.error("Active Starter plan is missing or invalid.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Registration is temporarily unavailable.",
+        )
+
     user = User(
         email=email,
         password_hash=hash_password(auth_data.password),
@@ -330,6 +344,19 @@ def register(
 
     try:
         db.add(user)
+        db.flush()
+
+        # Grant Starter plan credits to the new user.
+        # Balance starts at 0, so balance_after = starter credits.
+        starter_credit = CreditTransaction(
+            user_id=user.id,
+            transaction_type="signup_bonus",
+            credit_delta=starter_plan.credits,
+            balance_after=starter_plan.credits,
+            reference_key=f"signup-{uuid4().hex}",
+            description=f"Starter plan credits: {starter_plan.name}",
+        )
+        db.add(starter_credit)
         db.commit()
         db.refresh(user)
 
@@ -348,7 +375,11 @@ def register(
             detail="Account registration failed.",
         )
 
-    logger.info("New account registered: %s", user.id)
+    logger.info(
+        "New account registered: %s with %s starter credits",
+        user.id,
+        starter_plan.credits,
+    )
 
     return {
         "success": True,

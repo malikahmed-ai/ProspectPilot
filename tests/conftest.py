@@ -13,6 +13,7 @@ os.environ["SECRET_KEY"] = (
 
 from app.api import app
 from app.database.connection import Base, get_db
+from app.services.billing import seed_default_plans
 
 
 @pytest.fixture()
@@ -25,10 +26,24 @@ def test_engine():
 
     Base.metadata.create_all(bind=engine)
 
+    TestingSessionLocal = sessionmaker(
+        autocommit=False,
+        autoflush=False,
+        bind=engine,
+    )
+
+    db = TestingSessionLocal()
+
+    try:
+        seed_default_plans(db)
+    finally:
+        db.close()
+
     yield engine
 
     Base.metadata.drop_all(bind=engine)
     engine.dispose()
+
 
 @pytest.fixture()
 def db_session(test_engine):
@@ -45,9 +60,9 @@ def db_session(test_engine):
     finally:
         db.close()
 
+
 @pytest.fixture()
 def client(test_engine, monkeypatch):
-
     TestingSessionLocal = sessionmaker(
         autocommit=False,
         autoflush=False,
@@ -56,6 +71,7 @@ def client(test_engine, monkeypatch):
 
     def override_get_db():
         db = TestingSessionLocal()
+
         try:
             yield db
         finally:
@@ -70,7 +86,8 @@ def client(test_engine, monkeypatch):
         False,
     )
 
-    with TestClient(app) as test_client:
-        yield test_client
-
-    app.dependency_overrides.clear()
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
